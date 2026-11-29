@@ -1,35 +1,43 @@
 #+title: recent.mpv
 #+options: toc:nil
 
-Recently played menu backed by mpv's native watch history. The script itself is
+Enhanced recently played and watch later menus for mpv. The script itself is
 still =recent.lua=, so mpv script messages keep using the =recent= name.
 
-Requires mpv 0.40 or newer with =--save-watch-history=. The script does not keep
-its own log: entries come from =watch-history-path= (=~~state/watch_history.jsonl=
-by default) and are formatted exactly like the built-in =select-watch-history=
-binding. No key bindings are added by this script; the native =g-h= and =g-w=
-bindings are left untouched.
+Requires mpv 0.40 or newer. The script does not keep its own log: entries come
+from =watch-history-path= (=~~state/watch_history.jsonl= by default) and from
+the watch-later directory. Formatting and deduplication match the built-in
+=select.lua= menus.
+
+* Key bindings
+
+Override the native bindings in =input.conf=:
+
+#+begin_src ini
+g-h script-binding recent/watch-history  #! Recently played
+g-w script-binding recent/watch-later    #! Watch later
+#+end_src
+
+With uosc loaded, these open a fast paged uosc menu. Without uosc they fall back
+to the native =select-watch-history= / =select-watch-later= bindings.
 
 * uosc integration
 
-With [[https://github.com/tomasklaen/uosc][uosc]] loaded, a control can open the menu in uosc style:
+A control can also open the history menu:
 
 #+begin_src ini
 command:history:script-message-to recent display-recent?Recently played
 #+end_src
 
-To add a keyless item to the uosc menu, put this in =input.conf=:
-
-#+begin_src ini
-# script-message-to recent display-recent          #! Recently played
-#+end_src
-
-Without uosc, =display-recent= falls back to =script-binding select/select-watch-history=.
+The full list is kept in the script, but only one page (50 entries by default)
+is sent to uosc at a time. Paging and search are handled through callbacks, so
+uosc never has to measure thousands of item strings at once and the menu opens
+instantly. There is no startup work or prewarming.
 
 * Menu actions
 
 - Activate an entry: save the current position (optional) and load the file.
-- =Delete= action or =del= key: remove that single entry from the history file
+- =Delete= action or =del= key: remove that single entry (or watch-later file)
   after confirmation.
 
 * Settings
@@ -37,8 +45,7 @@ Without uosc, =display-recent= falls back to =script-binding select/select-watch
 =script-opts/recent.conf=:
 
 - =write_watch_later=yes= — save the current file's position before switching.
-- =prewarm_uosc=yes= — measure menu item widths once at startup so the first
-  visible opening of the menu is fast.
+- =page_size=50= — number of entries sent to uosc per page.
 
 Formatting and deduplication come from =script-opts/select.conf=
 (=history_date_format=, =hide_history_duplicates=), the options used by the

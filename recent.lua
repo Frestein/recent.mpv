@@ -1,73 +1,44 @@
--- Thin wrapper around mpv's native watch history (select.lua).
--- All entries live in watch_history.jsonl, maintained by mpv core. This script
--- adds no key bindings and writes no history of its own. It only exposes the
--- native entries through uosc, saves the current position before switching,
--- and allows removing a single entry.
+-- Enhanced recent menus for mpv.
+--
+-- g-h / g-w are remapped in input.conf to script bindings provided here.
+-- With uosc loaded, entries are shown in a paged menu: only one page is ever
+-- handed to uosc, so it never has to measure thousands of item strings at
+-- once. Search and deletion are handled through callbacks over the full,
+-- in-memory list. Without uosc, the native select.lua menus are used.
 
 local utils = require "mp.utils"
 local options = require "mp.options"
 
 local o = {
-	-- Write watch later for the current file before loading a history entry.
+	-- Save the current file's position before loading a history entry.
 	write_watch_later = true,
-	-- Measure menu item widths once at startup, so the first user-visible
-	-- opening of the menu is not slow. Disable if startup latency matters more.
-	prewarm_uosc = true,
+	-- Number of entries sent to uosc at once.
+	page_size = 50,
 }
 options.read_options(o)
 
--- Use the same formatting and deduplication settings as the native select.lua.
+-- Formatting and deduplication match the native select.lua.
 local native = {
 	history_date_format = "%Y-%m-%d %H:%M:%S",
 	hide_history_duplicates = true,
 }
 options.read_options(native, "select")
 
+local PAGE = math.max(1, math.floor(tonumber(o.page_size) or 50))
+local SCRIPT = mp.get_script_name()
+
 local uosc_available = false
-local pending_delete = nil
+local state = {
+	kind = nil,
+	source = nil,
+	entries = {},
+	query = "",
+	page = 1,
+	pending_delete = nil,
+}
 
-local function history_path()
-	local path = mp.get_property("watch-history-path")
-	if not path or path == "" then
-		path = "~~state/watch_history.jsonl"
-	end
+local function expand(path)
 	return mp.command_native({ "expand-path", path })
-end
-
--- Read the core history file once, keeping both raw lines (for deletion) and
--- parsed entries. Do not rewrite the file here: mpv appends to it itself.
-local function read_history()
-	local path = history_path()
-	local file, err = io.open(path, "r")
-	if not file then
-		return nil, err, path
-	end
-	local data = { path = path, lines = {}, entries = {} }
-	for line in file:lines() do
-		local n = #data.lines + 1
-		data.lines[n] = line
-		local entry = utils.parse_json(line)
-		if entry and entry.path then
-			entry.line = n
-			data.entries[#data.entries + 1] = entry
-		end
-	end
-	file:close()
-	return data
-end
-
--- Newest first, with the same duplicate handling as select.lua.
-local function display_entries(data)
-	local seen = {}
-	local entries = {}
-	for i = #data.entries, 1, -1 do
-		local entry = data.entries[i]
-		if not native.hide_history_duplicates or not seen[entry.path] then
-			seen[entry.path] = true
-			entries[#entries + 1] = entry
-		end
-	end
-	return entries
 end
 
 local function get_ext(path)
@@ -77,8 +48,47 @@ local function get_ext(path)
 	return (path:match(".+%.(%w+)$") or ""):upper()
 end
 
--- Match the informative output of the native console menu.
-local function format_entry(entry)
+local function history_file_path()
+	local path = mp.get_property("watch-history-path")
+	if not path or path == "" then
+		path = "~~state/watch_history.jsonl"
+	end
+	return expand(path)
+end
+
+local function read_history()
+	local file, err = io.open(history_file_path(), "r")
+	if not file then
+		return nil, err
+	end
+	local entries = {}
+	local line_number = 0
+	for line in file:lines() do
+		line_number = line_number + 1
+		local entry = utils.parse_json(line)
+		if entry and entry.path then
+			entry.line = line_number
+			entries[#entries + 1] = entry
+		end
+	end
+	file:close()
+	return entries
+end
+
+local function dedupe(entries)
+	local seen = {}
+	local result = {}
+	for i = #entries, 1, -1 do
+		local entry = entries[i]
+		if not native.hide_history_duplicates or not seen[entry.path] then
+			seen[entry.path] = true
+			result[#result + 1] = entry
+		end
+	end
+	return result
+end
+
+local function format_history(entry)
 	local ok, date = pcall(os.date, native.history_date_format, entry.time)
 	if not ok then
 		date = tostring(entry.time)
@@ -94,114 +104,226 @@ local function format_entry(entry)
 	return prefix .. filename .. " (" .. dir .. ")"
 end
 
-local function open_uosc_menu(menu)
-	mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(menu))
-end
-
-local function close_uosc_menu(menu_type)
-	mp.commandv("script-message-to", "uosc", "close-menu", menu_type or "recent_menu")
-end
-
-local function build_menu()
-	local data, err = read_history()
-	if not data then
-		mp.msg.warn("Cannot read watch history: " .. (err or "unknown error"))
-		mp.osd_message("Watch history unavailable", 3000)
+local function read_watch_later()
+	local dir = mp.get_property("current-watch-later-dir")
+	if not dir then
 		return nil
 	end
-	local entries = display_entries(data)
-	local menu = {
-		type = "recent_menu",
-		title = "Recently played",
-		items = {},
-		callback = { mp.get_script_name(), "menu-event" },
-	}
-	if #entries == 0 then
-		menu.items[1] = { title = "Nothing here", selectable = false, muted = true }
-		return menu
+	local entries = {}
+	for _, name in ipairs(utils.readdir(dir, "files") or {}) do
+		local full = utils.join_path(dir, name)
+		local file = io.open(full, "r")
+		if file then
+			local line = file:read()
+			file:close()
+			if line and line ~= "# redirect entry" and line:find("^#") then
+				local info = utils.file_info(full)
+				entries[#entries + 1] = {
+					path = line:sub(3),
+					time = info and info.mtime or 0,
+					file = full,
+				}
+			end
+		end
 	end
-	for i, entry in ipairs(entries) do
-		menu.items[i] = {
-			title = format_entry(entry),
+	table.sort(entries, function(a, b) return a.time > b.time end)
+	return entries
+end
+
+local function format_watch_later(entry)
+	local ok, date = pcall(os.date, "%Y-%m-%d", entry.time)
+	if not ok then
+		date = tostring(entry.time)
+	end
+	return date .. " " .. entry.path
+end
+
+local sources = {
+	history = {
+		type = "recent_history",
+		title = "Recently played",
+		read = function()
+			local entries = read_history()
+			return entries and dedupe(entries)
+		end,
+		format = format_history,
+	},
+	later = {
+		type = "recent_watch_later",
+		title = "Watch later",
+		read = read_watch_later,
+		format = format_watch_later,
+	},
+}
+
+local function filtered_entries()
+	if state.query == "" then
+		return state.entries
+	end
+	local terms = {}
+	for term in state.query:lower():gmatch("%S+") do
+		terms[#terms + 1] = term
+	end
+	local result = {}
+	for _, entry in ipairs(state.entries) do
+		local text = (state.source.format(entry) .. " " .. (entry.path or "")):lower()
+		local matches = true
+		for _, term in ipairs(terms) do
+			if not text:find(term, 1, true) then
+				matches = false
+				break
+			end
+		end
+		if matches then
+			result[#result + 1] = entry
+		end
+	end
+	return result
+end
+
+-- Only one page is ever sent to uosc. This is the lazy part: uosc measures
+-- PAGE titles instead of every history entry.
+local function build_menu()
+	local source = state.source
+	local entries = filtered_entries()
+	local total = #entries
+	if total > 0 and (state.page - 1) * PAGE + 1 > total then
+		state.page = math.ceil(total / PAGE)
+	end
+	local first = (state.page - 1) * PAGE + 1
+	local last = math.min(first + PAGE - 1, total)
+
+	local items = {}
+	for i = first, last do
+		local entry = entries[i]
+		items[#items + 1] = {
+			title = source.format(entry),
 			hint = get_ext(entry.path),
-			value = { i, entry.path, entry.line },
+			value = { path = entry.path, line = entry.line, file = entry.file },
 			actions = { { name = "delete", icon = "delete", label = "Delete (del)" } },
 		}
 	end
-	return menu
+	if #items == 0 then
+		items[1] = { title = "Nothing here", selectable = false, muted = true }
+	end
+	if first > 1 then
+		items[#items + 1] = {
+			title = "Newer entries",
+			value = { action = "page", page = state.page - 1 },
+		}
+	end
+	if last < total then
+		items[#items + 1] = {
+			title = string.format("Older entries (%d more)", total - last),
+			value = { action = "page", page = state.page + 1 },
+		}
+	end
+
+	return {
+		type = source.type,
+		title = source.title,
+		items = items,
+		callback = { SCRIPT, "menu-event" },
+		on_search = "callback",
+	}
 end
 
-local function display_recent()
+local function close_menu(menu_type)
+	mp.commandv("script-message-to", "uosc", "close-menu", menu_type)
+end
+
+local function open_menu(kind)
 	if not uosc_available then
-		mp.commandv("script-binding", "select/select-watch-history")
+		mp.commandv("script-binding", kind == "history"
+			and "select/select-watch-history" or "select/select-watch-later")
 		return
 	end
-	local menu = build_menu()
-	if menu then
-		open_uosc_menu(menu)
+	local source = sources[kind]
+	local entries = source.read()
+	if not entries then
+		mp.msg.warn("Cannot read " .. kind .. " entries")
+		mp.osd_message("No watch " .. kind .. " data available", 3000)
+		return
+	end
+	state.kind = kind
+	state.source = source
+	state.entries = entries
+	state.query = ""
+	state.page = 1
+	mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(build_menu()))
+end
+
+local function update_menu()
+	if state.source then
+		mp.commandv("script-message-to", "uosc", "update-menu", utils.format_json(build_menu()))
 	end
 end
 
 local function open_entry(value)
-	local index, path = tonumber(value[1]), value[2]
-	local data = read_history()
-	if not index or not path or not data then
+	if not value or not value.path then
 		return
 	end
-	local entry = display_entries(data)[index]
-	if not entry or entry.path ~= path then
-		mp.msg.warn("History entry changed; reopen the menu")
-		return
-	end
-	close_uosc_menu()
+	close_menu(state.source.type)
 	if o.write_watch_later then
 		mp.command("write-watch-later-config")
 	end
-	mp.commandv("loadfile", entry.path, "replace")
+	mp.commandv("loadfile", value.path, "replace")
 end
 
--- Remove exactly one line from the core history file.
 local function delete_entry(value)
-	local line = tonumber(value[3])
-	local data = read_history()
-	if not line or not data or not data.lines[line] then
+	if not value then
 		return
 	end
-	local entry = utils.parse_json(data.lines[line])
-	if not entry or not entry.path or entry.path ~= value[2] then
-		return
-	end
-	local kept = {}
-	for i, text in ipairs(data.lines) do
-		if i ~= line then
-			kept[#kept + 1] = text
+	local line = tonumber(value.line)
+	if line then
+		local path = history_file_path()
+		local file = io.open(path, "r")
+		if not file then
+			return
 		end
+		local lines = {}
+		for text in file:lines() do
+			lines[#lines + 1] = text
+		end
+		file:close()
+		if not lines[line] then
+			return
+		end
+		local kept = {}
+		for i, text in ipairs(lines) do
+			if i ~= line then
+				kept[#kept + 1] = text
+			end
+		end
+		local output = io.open(path, "w")
+		if not output then
+			mp.msg.error("Cannot update watch history")
+			return
+		end
+		output:write(table.concat(kept, "\n"))
+		if #kept > 0 then
+			output:write("\n")
+		end
+		output:close()
+	elseif value.file then
+		os.remove(value.file)
 	end
-	local file, err = io.open(data.path, "w")
-	if not file then
-		mp.msg.error("Cannot update watch history: " .. (err or "unknown error"))
-		return
-	end
-	file:write(table.concat(kept, "\n"))
-	if #kept > 0 then
-		file:write("\n")
-	end
-	file:close()
-	mp.osd_message("Removed one history entry", 2000)
+	mp.osd_message("Removed one entry", 2000)
 end
 
 local function confirm_delete(value)
-	pending_delete = value
+	state.pending_delete = value
+	close_menu(state.source.type)
 	local menu = {
 		type = "recent_confirm",
-		title = "Delete this history entry?",
+		title = "Delete this entry?",
 		items = {
 			{ title = "No", value = "no" },
 			{ title = "Yes, delete", value = "yes", bold = true },
 		},
-		callback = { mp.get_script_name(), "confirm-event" },
+		callback = { SCRIPT, "confirm-event" },
 	}
-	open_uosc_menu(menu)
+	mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(menu))
 end
 
 mp.register_script_message("menu-event", function(json)
@@ -209,19 +331,28 @@ mp.register_script_message("menu-event", function(json)
 	if not event then
 		return
 	end
+	if event.type == "search" then
+		state.query = event.query or ""
+		state.page = 1
+		update_menu()
+		return
+	end
 	local value = event.value
 	if event.type == "activate" and type(value) == "table" then
-		if event.action == "delete" then
-			close_uosc_menu()
-			confirm_delete(value)
-		else
-			open_entry(value)
+		if value.action == "page" then
+			state.page = tonumber(value.page) or 1
+			update_menu()
+		elseif value.path then
+			if event.action == "delete" then
+				confirm_delete(value)
+			else
+				open_entry(value)
+			end
 		end
 	elseif event.type == "key" and event.key == "del" and event.selected_item then
-		local item = event.selected_item
-		if type(item.value) == "table" then
-			close_uosc_menu()
-			confirm_delete(item.value)
+		local selected = event.selected_item.value
+		if type(selected) == "table" and selected.path then
+			confirm_delete(selected)
 		end
 	end
 end)
@@ -231,33 +362,26 @@ mp.register_script_message("confirm-event", function(json)
 	if not event or event.type ~= "activate" then
 		return
 	end
-	close_uosc_menu("recent_confirm")
-	if event.value == "yes" and pending_delete then
-		delete_entry(pending_delete)
+	close_menu("recent_confirm")
+	if event.value == "yes" and state.pending_delete then
+		delete_entry(state.pending_delete)
 	end
-	pending_delete = nil
-	display_recent()
+	state.pending_delete = nil
+	local kind = state.kind
+	if kind then
+		open_menu(kind)
+	end
 end)
 
-local function prewarm()
-	if not uosc_available or not o.prewarm_uosc then
-		return
-	end
-	local menu = build_menu()
-	if menu then
-		open_uosc_menu(menu)
-		close_uosc_menu()
-	end
-end
-
--- uosc broadcasts its version when it loads, so this also works when uosc
--- starts after this script.
+-- uosc broadcasts its version on load, so late loading is handled as well.
 mp.register_script_message("uosc-version", function()
 	uosc_available = true
-	mp.add_timeout(1, prewarm)
 end)
-mp.commandv("script-message-to", "uosc", "get-version", mp.get_script_name())
+mp.commandv("script-message-to", "uosc", "get-version", SCRIPT)
 
--- The only entry point for user scripts and uosc controls. Native g-h/g-w
--- bindings are left untouched.
-mp.register_script_message("display-recent", display_recent)
+-- Bound explicitly in input.conf: g-h / g-w. No other keys are touched.
+mp.add_key_binding(nil, "watch-history", function() open_menu("history") end)
+mp.add_key_binding(nil, "watch-later", function() open_menu("later") end)
+
+-- Kept for the uosc control button.
+mp.register_script_message("display-recent", function() open_menu("history") end)
