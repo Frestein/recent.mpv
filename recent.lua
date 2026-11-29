@@ -1,592 +1,263 @@
+-- Thin wrapper around mpv's native watch history (select.lua).
+-- All entries live in watch_history.jsonl, maintained by mpv core. This script
+-- adds no key bindings and writes no history of its own. It only exposes the
+-- native entries through uosc, saves the current position before switching,
+-- and allows removing a single entry.
+
+local utils = require "mp.utils"
+local options = require "mp.options"
+
 local o = {
-	-- Automatically save to log, otherwise only saves when requested
-	-- you need to bind a save key if you disable it
-	auto_save = true,
-	save_bind = "",
-	-- When automatically saving, skip entries with playback positions
-	-- past this value, in percent. 100 saves all, around 95 is
-	-- good for skipping videos that have reached final credits.
-	auto_save_skip_past = 100,
-	-- Display only the latest file from each directory
-	hide_same_dir = false,
-	-- Runs automatically when --idle
-	auto_run_idle = true,
-	-- Write watch later for current file when switching
+	-- Write watch later for the current file before loading a history entry.
 	write_watch_later = true,
-	-- Display menu bind
-	display_bind = "`",
-	-- Middle click: Select; Right click: Exit;
-	-- Scroll wheel: Up/Down
-	mouse_controls = true,
-	-- Reads from config directory or an absolute path
-	log_path = "history.log",
-	-- Date format in the log (see lua date formatting)
-	date_format = "%d/%m/%y %X",
-	-- Show file paths instead of media-title
-	show_paths = false,
-	--slice long filenames, and how many chars to show
-	slice_longfilenames = false,
-	slice_longfilenames_amount = 100,
-	-- Split paths to only show the file or show the full path
-	split_paths = true,
-	-- Font settings
-	font_scale = 50,
-	border_size = 0.7,
-	-- Highlight color in BGR hexadecimal
-	hi_color = "H46CFFF",
-	-- Draw ellipsis at start/end denoting ommited entries
-	ellipsis = false,
-	--Change maximum number to show items on integrated submenus in uosc or mpv-menu-plugin
-	list_show_amount = 20,
+	-- Measure menu item widths once at startup, so the first user-visible
+	-- opening of the menu is not slow. Disable if startup latency matters more.
+	prewarm_uosc = true,
 }
-(require("mp.options")).read_options(o, _, function() end)
-local utils = require("mp.utils")
+options.read_options(o)
 
-local cur_title, cur_path
-local list_drawn = false
+-- Use the same formatting and deduplication settings as the native select.lua.
+local native = {
+	history_date_format = "%Y-%m-%d %H:%M:%S",
+	hide_history_duplicates = true,
+}
+options.read_options(native, "select")
+
 local uosc_available = false
-local is_windows = package.config:sub(1, 1) == "\\"
+local pending_delete = nil
 
-local function mkdir(path)
-	if not utils.file_info(path) then
-		local cmd
-		if is_windows then
-			path = path:gsub("/", "\\")
-			cmd = { args = { "cmd", "/c", "mkdir", path } }
-		else
-			cmd = { args = { "mkdir", "-p", path } }
-		end
-		local res = utils.subprocess(cmd)
-		return res.status == 0
+local function history_path()
+	local path = mp.get_property("watch-history-path")
+	if not path or path == "" then
+		path = "~~state/watch_history.jsonl"
 	end
-	return true
+	return mp.command_native({ "expand-path", path })
 end
 
-local xdg_state_home = os.getenv("XDG_STATE_HOME")
-	or (
-		is_windows and os.getenv("LOCALAPPDATA") -- Windows
-		or (os.getenv("HOME") and utils.join_path(os.getenv("HOME"), ".local", "state") or "")
-	)
-
-local log_directory = utils.join_path(xdg_state_home, "mpv/recent")
-
-if not mkdir(log_directory) then
-	mp.msg.error("Failed to create log directory: " .. log_directory)
-	return
-end
-
-o.log_path = utils.join_path(log_directory, o.log_path)
-
-function esc_string(str)
-	return str:gsub("([%p])", "%%%1")
-end
-
-function is_protocol(path)
-	return type(path) == "string" and path:match("^%a[%a%d-_]+://") ~= nil
-end
-
-function normalize(path)
-	if normalize_path ~= nil then
-		if normalize_path then
-			path = mp.command_native({ "normalize-path", path })
-		else
-			local directory = mp.get_property("working-directory", "")
-			path = utils.join_path(directory, path:gsub("^%.[\\/]", ""))
-			if is_windows then
-				path = path:gsub("\\", "/")
-			end
-		end
-		return path
+-- Read the core history file once, keeping both raw lines (for deletion) and
+-- parsed entries. Do not rewrite the file here: mpv appends to it itself.
+local function read_history()
+	local path = history_path()
+	local file, err = io.open(path, "r")
+	if not file then
+		return nil, err, path
 	end
-
-	normalize_path = false
-
-	local commands = mp.get_property_native("command-list", {})
-	for _, command in ipairs(commands) do
-		if command.name == "normalize-path" then
-			normalize_path = true
-			break
+	local data = { path = path, lines = {}, entries = {} }
+	for line in file:lines() do
+		local n = #data.lines + 1
+		data.lines[n] = line
+		local entry = utils.parse_json(line)
+		if entry and entry.path then
+			entry.line = n
+			data.entries[#data.entries + 1] = entry
 		end
 	end
-	return normalize(path)
+	file:close()
+	return data
 end
 
--- from http://lua-users.org/wiki/LuaUnicode
-local UTF8_PATTERN = "[%z\1-\127\194-\244][\128-\191]*"
-
--- return a substring based on utf8 characters
--- like string.sub, but negative index is not supported
-local function utf8_sub(s, i, j)
-	local t = {}
-	local idx = 1
-	for match in s:gmatch(UTF8_PATTERN) do
-		if j and idx > j then
-			break
-		end
-		if idx >= i then
-			t[#t + 1] = match
-		end
-		idx = idx + 1
-	end
-	return table.concat(t)
-end
-
-function split_ext(filename)
-	local idx = filename:match(".+()%.%w+$")
-	if idx then
-		filename = filename:sub(1, idx - 1)
-	end
-	return filename
-end
-
-function strip_title(str)
-	if o.slice_longfilenames and str:len() > o.slice_longfilenames_amount + 5 then
-		str = utf8_sub(str, 1, o.slice_longfilenames_amount) .. "..."
-	end
-	return str
-end
-
-function get_ext(path)
-	if is_protocol(path) then
-		return path:match("^(%a[%w.+-]-)://"):upper()
-	else
-		local clean_path = path:match("^(.+):") or path
-		return clean_path:match(".+%.(%w+)$") and clean_path:match(".+%.(%w+)$"):upper() or nil
-	end
-end
-
-function get_dir(path)
-	if is_protocol(path) then
-		return path
-	end
-	local dir, filename = utils.split_path(path)
-	return dir
-end
-
-function get_filename(item)
-	if is_protocol(item.path) then
-		return item.title
-	end
-	local dir, filename = utils.split_path(item.path)
-	return filename
-end
-
-function get_path()
-	local path = mp.get_property("path")
-	local title = mp.get_property("media-title"):gsub('"', "")
-	if not path then
-		return
-	end
-	if is_protocol(path) then
-		return title, path
-	else
-		local path = normalize(path)
-		return title, path
-	end
-end
-
-function unbind()
-	if o.mouse_controls then
-		mp.remove_key_binding("recent-WUP")
-		mp.remove_key_binding("recent-WDOWN")
-		mp.remove_key_binding("recent-MMID")
-		mp.remove_key_binding("recent-MRIGHT")
-	end
-	mp.remove_key_binding("recent-UP")
-	mp.remove_key_binding("recent-DOWN")
-	mp.remove_key_binding("recent-ENTER")
-	mp.remove_key_binding("recent-1")
-	mp.remove_key_binding("recent-2")
-	mp.remove_key_binding("recent-3")
-	mp.remove_key_binding("recent-4")
-	mp.remove_key_binding("recent-5")
-	mp.remove_key_binding("recent-6")
-	mp.remove_key_binding("recent-7")
-	mp.remove_key_binding("recent-8")
-	mp.remove_key_binding("recent-9")
-	mp.remove_key_binding("recent-0")
-	mp.remove_key_binding("recent-ESC")
-	mp.remove_key_binding("recent-DEL")
-	mp.set_osd_ass(0, 0, "")
-	list_drawn = false
-end
-
-function read_log(func)
-	local f = io.open(o.log_path, "r")
-	if not f then
-		return
-	end
-	local list = {}
-	for line in f:lines() do
-		if not line:match("^%s*$") then
-			table.insert(list, (func(line)))
+-- Newest first, with the same duplicate handling as select.lua.
+local function display_entries(data)
+	local seen = {}
+	local entries = {}
+	for i = #data.entries, 1, -1 do
+		local entry = data.entries[i]
+		if not native.hide_history_duplicates or not seen[entry.path] then
+			seen[entry.path] = true
+			entries[#entries + 1] = entry
 		end
 	end
-	f:close()
-	return list
+	return entries
 end
 
-function read_log_table()
-	return read_log(function(line)
-		local t, p
-		t, p = line:match('^.-"(.-)" | (.*)$')
-		return { title = t, path = p }
-	end)
+local function get_ext(path)
+	if path:find("://") then
+		return (path:match("^(%a[%w.+-]-)://") or ""):upper()
+	end
+	return (path:match(".+%.(%w+)$") or ""):upper()
 end
 
-function table_reverse(table)
-	local reversed_table = {}
-	for i = 1, #table do
-		reversed_table[#table - i + 1] = table[i]
+-- Match the informative output of the native console menu.
+local function format_entry(entry)
+	local ok, date = pcall(os.date, native.history_date_format, entry.time)
+	if not ok then
+		date = tostring(entry.time)
 	end
-	return reversed_table
+	local prefix = "(" .. date .. ") "
+	if entry.title then
+		return prefix .. entry.title .. " (" .. entry.path .. ")"
+	end
+	if entry.path:find("://") then
+		return prefix .. entry.path
+	end
+	local dir, filename = utils.split_path(entry.path)
+	return prefix .. filename .. " (" .. dir .. ")"
 end
 
-function hide_same_dir(content)
-	local lists = {}
-	local dir_cache = {}
-	for i = 1, #content do
-		local dirname = get_dir(content[#content - i + 1].path)
-		if not dir_cache[dirname] then
-			table.insert(lists, content[#content - i + 1])
-		end
-		if dirname ~= "." then
-			dir_cache[dirname] = true
-		end
-	end
-	return table_reverse(lists)
+local function open_uosc_menu(menu)
+	mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(menu))
 end
 
-local dyn_menu = {
-	ready = false,
-	type = "submenu",
-	submenu = {},
-}
+local function close_uosc_menu(menu_type)
+	mp.commandv("script-message-to", "uosc", "close-menu", menu_type or "recent_menu")
+end
 
-function update_dyn_menu_items()
-	local menu = {}
-	local lists = read_log_table()
-	if not lists or not lists[1] then
-		return
+local function build_menu()
+	local data, err = read_history()
+	if not data then
+		mp.msg.warn("Cannot read watch history: " .. (err or "unknown error"))
+		mp.osd_message("Watch history unavailable", 3000)
+		return nil
 	end
-	if o.hide_same_dir then
-		lists = hide_same_dir(lists)
+	local entries = display_entries(data)
+	local menu = {
+		type = "recent_menu",
+		title = "Recently played",
+		items = {},
+		callback = { mp.get_script_name(), "menu-event" },
+	}
+	if #entries == 0 then
+		menu.items[1] = { title = "Nothing here", selectable = false, muted = true }
+		return menu
 	end
-	if #lists > o.list_show_amount then
-		length = o.list_show_amount
-	else
-		length = #lists
-	end
-	for i = 1, length do
-		menu[#menu + 1] = {
-			title = string.format(
-				"%s\t%s",
-				o.show_paths and strip_title(split_ext(get_filename(lists[#lists - i + 1])))
-					or strip_title(split_ext(lists[#lists - i + 1].title)),
-				get_ext(lists[#lists - i + 1].path)
-			),
-			cmd = string.format("loadfile '%s'", lists[#lists - i + 1].path),
+	for i, entry in ipairs(entries) do
+		menu.items[i] = {
+			title = format_entry(entry),
+			hint = get_ext(entry.path),
+			value = { i, entry.path, entry.line },
+			actions = { { name = "delete", icon = "delete", label = "Delete (del)" } },
 		}
 	end
-	dyn_menu.submenu = menu
-	mp.commandv("script-message-to", "dyn_menu", "update", "recent", utils.format_json(dyn_menu))
+	return menu
 end
 
--- Write path to log on file end
--- removing duplicates along the way
-function write_log(delete)
-	if
-		not cur_path
-		or (
-			cur_path:match("bd://")
-			or cur_path:match("dvd://")
-			or cur_path:match("dvb://")
-			or cur_path:match("cdda://")
-		)
-	then
+local function display_recent()
+	if not uosc_available then
+		mp.commandv("script-binding", "select/select-watch-history")
 		return
 	end
-	local content = read_log(function(line)
-		if line:find(esc_string(cur_path)) then
-			return nil
-		else
-			return line
-		end
-	end)
-	f = io.open(o.log_path, "w+")
-	if content then
-		for i = 1, #content do
-			f:write(("%s\n"):format(content[i]))
-		end
-	end
-	if not delete then
-		f:write(('[%s] "%s" | %s\n'):format(os.date(o.date_format), cur_title, cur_path))
-	end
-	f:close()
-	if dyn_menu.ready then
-		update_dyn_menu_items()
+	local menu = build_menu()
+	if menu then
+		open_uosc_menu(menu)
 	end
 end
 
--- Display list on OSD and terminal
-function draw_list(list, start, choice)
-	local font_scale = o.font_scale * (display_scale or 1)
-	local msg = string.format("{\\fscx%f}{\\fscy%f}{\\bord%f}", font_scale, font_scale, o.border_size)
-	local hi_start = string.format("{\\1c&H%s}", o.hi_color)
-	local hi_end = "{\\1c&HFFFFFF}"
-	if o.ellipsis then
-		if start ~= 0 then
-			msg = msg .. "..."
-		end
-		msg = msg .. "\\h\\N\\N"
-	end
-	local size = #list
-	for i = 1, math.min(10, size - start), 1 do
-		local key = i % 10
-		local p
-		if o.show_paths then
-			if o.split_paths or is_protocol(list[size - start - i + 1].path) then
-				p = get_filename(list[size - start - i + 1])
-			else
-				p = list[size - start - i + 1].path or ""
-			end
-		else
-			p = list[size - start - i + 1].title or list[size - start - i + 1].path or ""
-		end
-		p = p:gsub("\\", "\\\239\187\191"):gsub("{", "\\{"):gsub("^ ", "\\h")
-		if i == choice + 1 then
-			msg = msg .. hi_start .. "(" .. key .. ")  " .. strip_title(p) .. "\\N\\N" .. hi_end
-		else
-			msg = msg .. "(" .. key .. ")  " .. strip_title(p) .. "\\N\\N"
-		end
-		if not list_drawn then
-			print("(" .. key .. ") " .. p)
-		end
-	end
-	if o.ellipsis and start + 10 < size then
-		msg = msg .. "..."
-	end
-	mp.set_osd_ass(0, 0, msg)
-end
-
--- Handle up/down keys
-function select(list, start, choice, inc)
-	choice = choice + inc
-	if choice < 0 then
-		choice = choice + 1
-		start = start + inc
-	elseif choice >= math.min(#list, 10) then
-		choice = choice - 1
-		start = start + inc
-	end
-	if start > math.max(#list - 10, 0) then
-		start = start - 1
-	elseif start < 0 then
-		start = start + 1
-	end
-	draw_list(list, start, choice)
-	return start, choice
-end
-
--- Delete selected entry from the log
-function delete(list, start, choice)
-	local playing_path = cur_path
-	cur_path = list[#list - start - choice].path
-	if not cur_path then
-		print("Failed to delete")
+local function open_entry(value)
+	local index, path = tonumber(value[1]), value[2]
+	local data = read_history()
+	if not index or not path or not data then
 		return
 	end
-	write_log(true)
-	print('Deleted "' .. cur_path .. '"')
-	cur_path = playing_path
-end
-
--- Load file and remove binds
-function load(list, start, choice)
-	unbind()
-	if start + choice >= #list then
+	local entry = display_entries(data)[index]
+	if not entry or entry.path ~= path then
+		mp.msg.warn("History entry changed; reopen the menu")
 		return
 	end
+	close_uosc_menu()
 	if o.write_watch_later then
 		mp.command("write-watch-later-config")
 	end
-	mp.commandv("loadfile", list[#list - start - choice].path, "replace")
+	mp.commandv("loadfile", entry.path, "replace")
 end
 
--- play last played file
-function play_last()
-	local lists = read_log_table()
-	if not lists or not lists[1] then
+-- Remove exactly one line from the core history file.
+local function delete_entry(value)
+	local line = tonumber(value[3])
+	local data = read_history()
+	if not line or not data or not data.lines[line] then
 		return
 	end
-	mp.commandv("loadfile", lists[#lists].path, "replace")
+	local entry = utils.parse_json(data.lines[line])
+	if not entry or not entry.path or entry.path ~= value[2] then
+		return
+	end
+	local kept = {}
+	for i, text in ipairs(data.lines) do
+		if i ~= line then
+			kept[#kept + 1] = text
+		end
+	end
+	local file, err = io.open(data.path, "w")
+	if not file then
+		mp.msg.error("Cannot update watch history: " .. (err or "unknown error"))
+		return
+	end
+	file:write(table.concat(kept, "\n"))
+	if #kept > 0 then
+		file:write("\n")
+	end
+	file:close()
+	mp.osd_message("Removed one history entry", 2000)
 end
 
--- Open the recent submenu for uosc
-function open_menu(lists)
+local function confirm_delete(value)
+	pending_delete = value
 	local menu = {
-		type = "recent_menu",
-		title = "Recent",
-		items = { { title = "Nothing here", value = "ignore" } },
+		type = "recent_confirm",
+		title = "Delete this history entry?",
+		items = {
+			{ title = "No", value = "no" },
+			{ title = "Yes, delete", value = "yes", bold = true },
+		},
+		callback = { mp.get_script_name(), "confirm-event" },
 	}
-	if #lists > o.list_show_amount then
-		length = o.list_show_amount
-	else
-		length = #lists
-	end
-	for i = 1, length do
-		menu.items[i] = {
-			title = o.show_paths and strip_title(split_ext(get_filename(lists[#lists - i + 1])))
-				or strip_title(split_ext(lists[#lists - i + 1].title)),
-			hint = get_ext(lists[#lists - i + 1].path),
-			value = { "loadfile", lists[#lists - i + 1].path, "replace" },
-		}
-	end
-	local json = utils.format_json(menu)
-	mp.commandv("script-message-to", "uosc", "open-menu", json)
+	open_uosc_menu(menu)
 end
 
--- Display list and add keybinds
-function display_list()
-	if list_drawn then
-		unbind()
+mp.register_script_message("menu-event", function(json)
+	local event = utils.parse_json(json)
+	if not event then
 		return
 	end
-	local list = read_log_table()
-	if not list or not list[1] then
-		mp.osd_message("Log empty")
-		return
-	end
-	if o.hide_same_dir then
-		list = hide_same_dir(list)
-	end
-	if uosc_available then
-		open_menu(list)
-		return
-	end
-	local choice = 0
-	local start = 0
-	draw_list(list, start, choice)
-	list_drawn = true
-
-	mp.add_forced_key_binding("UP", "recent-UP", function()
-		start, choice = select(list, start, choice, -1)
-	end, { repeatable = true })
-	mp.add_forced_key_binding("DOWN", "recent-DOWN", function()
-		start, choice = select(list, start, choice, 1)
-	end, { repeatable = true })
-	mp.add_forced_key_binding("ENTER", "recent-ENTER", function()
-		load(list, start, choice)
-	end)
-	mp.add_forced_key_binding("DEL", "recent-DEL", function()
-		delete(list, start, choice)
-		list = read_log_table()
-		if not list or not list[1] then
-			unbind()
-			return
+	local value = event.value
+	if event.type == "activate" and type(value) == "table" then
+		if event.action == "delete" then
+			close_uosc_menu()
+			confirm_delete(value)
+		else
+			open_entry(value)
 		end
-		start, choice = select(list, start, choice, 0)
-	end)
-	if o.mouse_controls then
-		mp.add_forced_key_binding("WHEEL_UP", "recent-WUP", function()
-			start, choice = select(list, start, choice, -1)
-		end)
-		mp.add_forced_key_binding("WHEEL_DOWN", "recent-WDOWN", function()
-			start, choice = select(list, start, choice, 1)
-		end)
-		mp.add_forced_key_binding("MBTN_MID", "recent-MMID", function()
-			load(list, start, choice)
-		end)
-		mp.add_forced_key_binding("MBTN_RIGHT", "recent-MRIGHT", function()
-			unbind()
-		end)
-	end
-	mp.add_forced_key_binding("1", "recent-1", function()
-		load(list, start, 0)
-	end)
-	mp.add_forced_key_binding("2", "recent-2", function()
-		load(list, start, 1)
-	end)
-	mp.add_forced_key_binding("3", "recent-3", function()
-		load(list, start, 2)
-	end)
-	mp.add_forced_key_binding("4", "recent-4", function()
-		load(list, start, 3)
-	end)
-	mp.add_forced_key_binding("5", "recent-5", function()
-		load(list, start, 4)
-	end)
-	mp.add_forced_key_binding("6", "recent-6", function()
-		load(list, start, 5)
-	end)
-	mp.add_forced_key_binding("7", "recent-7", function()
-		load(list, start, 6)
-	end)
-	mp.add_forced_key_binding("8", "recent-8", function()
-		load(list, start, 7)
-	end)
-	mp.add_forced_key_binding("9", "recent-9", function()
-		load(list, start, 8)
-	end)
-	mp.add_forced_key_binding("0", "recent-0", function()
-		load(list, start, 9)
-	end)
-	mp.add_forced_key_binding("ESC", "recent-ESC", function()
-		unbind()
-	end)
-end
-
-local function run_idle()
-	mp.observe_property("idle-active", "bool", function(_, v)
-		if o.auto_run_idle and v and not uosc_available then
-			display_list()
+	elseif event.type == "key" and event.key == "del" and event.selected_item then
+		local item = event.selected_item
+		if type(item.value) == "table" then
+			close_uosc_menu()
+			confirm_delete(item.value)
 		end
-	end)
-end
-
--- mpv-menu-plugin integration
-mp.register_script_message("menu-ready", function()
-	dyn_menu.ready = true
-	update_dyn_menu_items()
+	end
 end)
 
--- check if uosc is running
-mp.register_script_message("uosc-version", function(version)
+mp.register_script_message("confirm-event", function(json)
+	local event = utils.parse_json(json)
+	if not event or event.type ~= "activate" then
+		return
+	end
+	close_uosc_menu("recent_confirm")
+	if event.value == "yes" and pending_delete then
+		delete_entry(pending_delete)
+	end
+	pending_delete = nil
+	display_recent()
+end)
+
+local function prewarm()
+	if not uosc_available or not o.prewarm_uosc then
+		return
+	end
+	local menu = build_menu()
+	if menu then
+		open_uosc_menu(menu)
+		close_uosc_menu()
+	end
+end
+
+-- uosc broadcasts its version when it loads, so this also works when uosc
+-- starts after this script.
+mp.register_script_message("uosc-version", function()
 	uosc_available = true
+	mp.add_timeout(1, prewarm)
 end)
 mp.commandv("script-message-to", "uosc", "get-version", mp.get_script_name())
 
-mp.observe_property("display-hidpi-scale", "native", function(_, scale)
-	if scale then
-		display_scale = scale
-		run_idle()
-	end
-end)
-
-mp.register_event("file-loaded", function()
-	unbind()
-	cur_title, cur_path = get_path()
-end)
-
--- Using hook, as at the "end-file" event the playback position info is already unset.
-mp.add_hook("on_unload", 9, function()
-	if not o.auto_save then
-		return
-	end
-	local pos = mp.get_property("percent-pos")
-	if not pos then
-		return
-	end
-	if tonumber(pos) <= o.auto_save_skip_past then
-		write_log(false)
-	else
-		write_log(true)
-	end
-end)
-
-mp.add_key_binding(nil, "display-recent", display_list)
-mp.add_key_binding(nil, "recent-save", function()
-	write_log(false)
-	mp.osd_message("Saved entry to log")
-end)
-mp.add_key_binding(nil, "play-last", play_last)
+-- The only entry point for user scripts and uosc controls. Native g-h/g-w
+-- bindings are left untouched.
+mp.register_script_message("display-recent", display_recent)
