@@ -194,6 +194,13 @@ local function build_menu()
 	local last = math.min(first + PAGE - 1, total)
 
 	local items = {}
+	-- Keep the "newer" navigation at the top of the menu.
+	if first > 1 then
+		items[1] = {
+			title = "Newer entries",
+			value = { action = "page", page = state.page - 1 },
+		}
+	end
 	for i = first, last do
 		local entry = entries[i]
 		items[#items + 1] = {
@@ -203,20 +210,14 @@ local function build_menu()
 			actions = { { name = "delete", icon = "delete", label = "Delete (del)" } },
 		}
 	end
-	if #items == 0 then
-		items[1] = { title = "Nothing here", selectable = false, muted = true }
-	end
-	if first > 1 then
-		items[#items + 1] = {
-			title = "Newer entries",
-			value = { action = "page", page = state.page - 1 },
-		}
-	end
 	if last < total then
 		items[#items + 1] = {
 			title = string.format("Older entries (%d more)", total - last),
 			value = { action = "page", page = state.page + 1 },
 		}
+	end
+	if #items == 0 then
+		items[1] = { title = "Nothing here", selectable = false, muted = true }
 	end
 
 	return {
@@ -253,9 +254,18 @@ local function open_menu(kind)
 	mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(build_menu()))
 end
 
+-- `update-menu` preserves uosc's search widget, so live filtering must use it.
 local function update_menu()
 	if state.source then
 		mp.commandv("script-message-to", "uosc", "update-menu", utils.format_json(build_menu()))
+	end
+end
+
+-- A fresh `open-menu` resets uosc's mouse_nav and scroll state. `update-menu`
+-- would keep both, which makes paging by mouse stay scrolled to the bottom.
+local function reopen_menu()
+	if state.source then
+		mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(build_menu()))
 	end
 end
 
@@ -335,13 +345,16 @@ mp.register_script_message("menu-event", function(json)
 		state.query = event.query or ""
 		state.page = 1
 		update_menu()
+		if state.source then
+			mp.commandv("script-message-to", "uosc", "select-menu-item", state.source.type, "1")
+		end
 		return
 	end
 	local value = event.value
 	if event.type == "activate" and type(value) == "table" then
 		if value.action == "page" then
 			state.page = tonumber(value.page) or 1
-			update_menu()
+			reopen_menu()
 		elseif value.path then
 			if event.action == "delete" then
 				confirm_delete(value)
