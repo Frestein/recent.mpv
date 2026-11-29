@@ -44,3 +44,7 @@ select/select-watch-history`.
 Formatting and deduplication come from `script-opts/select.conf`
 (`history_date_format`, `hide_history_duplicates`), the options used by the
 native `select.lua`.
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).
