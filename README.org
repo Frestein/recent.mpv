@@ -37,8 +37,10 @@ instantly. There is no startup work or prewarming.
 * Menu actions
 
 - Activate an entry: save the current position (optional) and load the file.
+  If the file no longer exists, the entry is removed from the list (history line
+  or watch-later file) instead.
 - =Delete= action or =del= key: remove that single entry (or watch-later file)
-  after confirmation.
+  immediately, without confirmation.
 
 * Settings
 
@@ -46,6 +48,7 @@ instantly. There is no startup work or prewarming.
 
 - =write_watch_later=yes= — save the current file's position before switching.
 - =page_size=50= — number of entries sent to uosc per page.
+- =remove_missing=yes= — drop a selected entry when its file is unavailable.
 
 Formatting and deduplication come from =script-opts/select.conf=
 (=history_date_format=, =hide_history_duplicates=), the options used by the

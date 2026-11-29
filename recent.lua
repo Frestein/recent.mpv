@@ -14,6 +14,8 @@ local o = {
 	write_watch_later = true,
 	-- Number of entries sent to uosc at once.
 	page_size = 50,
+	-- Remove a selected entry when its file no longer exists.
+	remove_missing = true,
 }
 options.read_options(o)
 
@@ -34,7 +36,6 @@ local state = {
 	entries = {},
 	query = "",
 	page = 1,
-	pending_delete = nil,
 }
 
 local function expand(path)
@@ -269,9 +270,18 @@ local function reopen_menu()
 	end
 end
 
+local delete_entry
+
 local function open_entry(value)
 	if not value or not value.path then
 		return
+	end
+	if o.remove_missing and not value.path:find("://") then
+		if not utils.file_info(value.path) then
+			delete_entry(value)
+			open_menu(state.kind)
+			return
+		end
 	end
 	close_menu(state.source.type)
 	if o.write_watch_later then
@@ -280,7 +290,7 @@ local function open_entry(value)
 	mp.commandv("loadfile", value.path, "replace")
 end
 
-local function delete_entry(value)
+function delete_entry(value)
 	if not value then
 		return
 	end
@@ -318,22 +328,6 @@ local function delete_entry(value)
 	elseif value.file then
 		os.remove(value.file)
 	end
-	mp.osd_message("Removed one entry", 2000)
-end
-
-local function confirm_delete(value)
-	state.pending_delete = value
-	close_menu(state.source.type)
-	local menu = {
-		type = "recent_confirm",
-		title = "Delete this entry?",
-		items = {
-			{ title = "No", value = "no" },
-			{ title = "Yes, delete", value = "yes", bold = true },
-		},
-		callback = { SCRIPT, "confirm-event" },
-	}
-	mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(menu))
 end
 
 mp.register_script_message("menu-event", function(json)
@@ -357,7 +351,8 @@ mp.register_script_message("menu-event", function(json)
 			reopen_menu()
 		elseif value.path then
 			if event.action == "delete" then
-				confirm_delete(value)
+				delete_entry(value)
+				open_menu(state.kind)
 			else
 				open_entry(value)
 			end
@@ -365,24 +360,9 @@ mp.register_script_message("menu-event", function(json)
 	elseif event.type == "key" and event.key == "del" and event.selected_item then
 		local selected = event.selected_item.value
 		if type(selected) == "table" and selected.path then
-			confirm_delete(selected)
+			delete_entry(selected)
+			open_menu(state.kind)
 		end
-	end
-end)
-
-mp.register_script_message("confirm-event", function(json)
-	local event = utils.parse_json(json)
-	if not event or event.type ~= "activate" then
-		return
-	end
-	close_menu("recent_confirm")
-	if event.value == "yes" and state.pending_delete then
-		delete_entry(state.pending_delete)
-	end
-	state.pending_delete = nil
-	local kind = state.kind
-	if kind then
-		open_menu(kind)
 	end
 end)
 
