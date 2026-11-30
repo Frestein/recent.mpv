@@ -386,6 +386,160 @@ mp.register_script_message("menu-event", function(json)
 	end
 end)
 
+-- Manually invoked cleanup of entries whose files no longer exist. URL entries
+-- are skipped: their availability cannot be checked with file_info.
+local cleanup_state = nil
+
+local function start_cleanup(selection)
+	if cleanup_state then
+		return
+	end
+	if not uosc_available then
+		mp.msg.warn("Cleanup requires uosc")
+		return
+	end
+	selection = selection or ""
+	if selection ~= "history" and selection ~= "later" then
+		selection = "all"
+	end
+
+	local queue = {}
+	-- Deduplicate per source: the same path is normally present in both the
+	-- history and watch-later lists, and both need to be checked.
+	local seen = { history = {}, later = {} }
+	local function add(path, kind, file)
+		if not path or path:find("://") or seen[kind][path] then
+			return
+		end
+		seen[kind][path] = true
+		queue[#queue + 1] = { path = path, kind = kind, file = file }
+	end
+
+	if selection ~= "later" then
+		for _, entry in ipairs(dedupe(read_history() or {})) do
+			add(entry.path, "history")
+		end
+	end
+	if selection ~= "history" then
+		for _, entry in ipairs(read_watch_later() or {}) do
+			add(entry.path, "later", entry.file)
+		end
+	end
+
+	cleanup_state = {
+		queue = queue,
+		index = 1,
+		missing_history = {},
+		missing_later = {},
+	}
+	if #queue == 0 then
+		cleanup_state = nil
+		return
+	end
+
+	local function step()
+		if not cleanup_state then
+			return
+		end
+		for _ = 1, 100 do
+			local item = cleanup_state.queue[cleanup_state.index]
+			if not item then
+				local history_count = 0
+				for _ in pairs(cleanup_state.missing_history) do
+					history_count = history_count + 1
+				end
+				local later_count = 0
+				for _ in pairs(cleanup_state.missing_later) do
+					later_count = later_count + 1
+				end
+				if history_count + later_count == 0 then
+					cleanup_state = nil
+					return
+				end
+				local menu = {
+					type = "recent_cleanup_confirm",
+					title = string.format(
+						"Remove %d history and %d watch-later entries?",
+						history_count, later_count
+					),
+					items = {
+						{ title = "No", value = "no" },
+						{ title = "Yes, remove", value = "yes", bold = true },
+					},
+					callback = { SCRIPT, "cleanup-event" },
+				}
+				mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json(menu))
+				return
+			end
+			cleanup_state.index = cleanup_state.index + 1
+			if not utils.file_info(item.path) then
+				if item.kind == "history" then
+					cleanup_state.missing_history[item.path] = true
+				else
+					cleanup_state.missing_later[item.file] = item.path
+				end
+			end
+		end
+		mp.add_timeout(0.01, step)
+	end
+	step()
+end
+
+local function apply_cleanup()
+	if not cleanup_state then
+		return
+	end
+	local missing = cleanup_state.missing_history
+	if next(missing) then
+		local path = history_file_path()
+		local file = io.open(path, "r")
+		if file then
+			local kept = {}
+			for line in file:lines() do
+				local entry = utils.parse_json(line)
+				if not entry or not missing[entry.path] then
+					kept[#kept + 1] = line
+				end
+			end
+			file:close()
+			local output = io.open(path, "w")
+			if output then
+				output:write(table.concat(kept, "\n"))
+				if #kept > 0 then
+					output:write("\n")
+				end
+				output:close()
+			end
+		end
+	end
+	for file in pairs(cleanup_state.missing_later) do
+		os.remove(file)
+	end
+	cleanup_state = nil
+	close_menu("recent_cleanup_confirm")
+	refresh_menu()
+end
+
+mp.register_script_message("cleanup-event", function(json)
+	local event = utils.parse_json(json)
+	if not event or event.type ~= "activate" then
+		return
+	end
+	if event.value == "yes" then
+		apply_cleanup()
+	else
+		cleanup_state = nil
+		close_menu("recent_cleanup_confirm")
+	end
+end)
+
+mp.register_script_message("cleanup", function(arg)
+	start_cleanup(arg)
+end)
+mp.add_key_binding(nil, "cleanup", function(info)
+	start_cleanup(info.arg)
+end, { complex = true })
+
 -- uosc broadcasts its version on load, so late loading is handled as well.
 mp.register_script_message("uosc-version", function()
 	uosc_available = true

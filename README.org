@@ -42,6 +42,14 @@ instantly. There is no startup work or prewarming.
 - =Delete= action or =del= key: remove that single entry (or watch-later file)
   immediately, without confirmation.
 
+* Cleanup
+
+Call =script-message-to recent cleanup= (or =script-binding recent/cleanup=) to
+scan all history and watch-later entries for missing local files. URLs are
+skipped. A confirmation shows how many entries were found before they are
+removed; nothing is printed afterwards. Pass =history= or =later= to limit the
+scan to one source.
+
 * Settings
 
 =script-opts/recent.conf=:
