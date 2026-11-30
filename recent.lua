@@ -550,5 +550,6 @@ mp.commandv("script-message-to", "uosc", "get-version", SCRIPT)
 mp.add_key_binding(nil, "watch-history", function() open_menu("history") end)
 mp.add_key_binding(nil, "watch-later", function() open_menu("later") end)
 
--- Kept for the uosc control button.
+-- Kept for the uosc control buttons.
 mp.register_script_message("display-recent", function() open_menu("history") end)
+mp.register_script_message("display-watch-later", function() open_menu("later") end)
