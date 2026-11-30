@@ -270,6 +270,26 @@ local function reopen_menu()
 	end
 end
 
+-- Reload entries after a deletion but keep the current page and query. If the
+-- page became empty, fall back to the previous one (page 1 stays page 1).
+local function refresh_menu()
+	if not state.source then
+		return
+	end
+	local entries = state.source.read()
+	if entries then
+		state.entries = entries
+	end
+	local total = #filtered_entries()
+	if total == 0 then
+		state.page = 1
+	elseif (state.page - 1) * PAGE + 1 > total then
+		state.page = math.max(1, math.ceil(total / PAGE))
+	end
+	-- Keep uosc's scroll position: unlike paging, deletion should not jump.
+	update_menu()
+end
+
 local delete_entry
 
 local function open_entry(value)
@@ -279,7 +299,7 @@ local function open_entry(value)
 	if o.remove_missing and not value.path:find("://") then
 		if not utils.file_info(value.path) then
 			delete_entry(value)
-			open_menu(state.kind)
+			refresh_menu()
 			return
 		end
 	end
@@ -352,7 +372,7 @@ mp.register_script_message("menu-event", function(json)
 		elseif value.path then
 			if event.action == "delete" then
 				delete_entry(value)
-				open_menu(state.kind)
+				refresh_menu()
 			else
 				open_entry(value)
 			end
@@ -361,7 +381,7 @@ mp.register_script_message("menu-event", function(json)
 		local selected = event.selected_item.value
 		if type(selected) == "table" and selected.path then
 			delete_entry(selected)
-			open_menu(state.kind)
+			refresh_menu()
 		end
 	end
 end)
