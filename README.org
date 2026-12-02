@@ -1,8 +1,9 @@
-#+title: recent.mpv
+#+title: ⏮️ recent.mpv
+#+author: Frestein
+#+email: fresteinart@gmail.com
 #+options: toc:nil
 
-Enhanced recently played and watch later menus for mpv. The script itself is
-still =recent.lua=, so mpv script messages keep using the =recent= name.
+Enhanced recently played and watch later menus for mpv.
 
 Requires mpv 0.40 or newer. The script does not keep its own log: entries come
 from =watch-history-path= (=~~state/watch_history.jsonl= by default) and from
@@ -18,29 +19,30 @@ g-h script-binding recent/watch-history  #! Recently played
 g-w script-binding recent/watch-later    #! Watch later
 #+end_src
 
-With uosc loaded, these open a fast paged uosc menu. Without uosc they fall back
-to the native =select-watch-history= / =select-watch-later= bindings.
+With uosc loaded, these open a paged uosc menu. Without uosc they fall back to an
+amazingly fast native menu for =select-watch-history= / =select-watch-later=
+bindings.
 
 * uosc integration
 
-A control can also open the history menu:
+A control can also open the history or watch-later menu:
 
 #+begin_src ini
 command:history:script-message-to recent display-recent?Recently played
+command:schedule:script-message-to recent display-watch-later?Watch later
 #+end_src
 
-The full list is kept in the script, but only one page (50 entries by default)
-is sent to uosc at a time. Paging and search are handled through callbacks, so
-uosc never has to measure thousands of item strings at once and the menu opens
-instantly. There is no startup work or prewarming.
+uosc menus are paged because of performance issues in uosc itself. The full list
+is kept in the script, but only one page (50 entries by default) is sent to uosc
+at a time. Paging and search are handled through callbacks, so uosc never has to
+measure thousands of item strings at once.
 
 * Menu actions
 
 - Activate an entry: save the current position (optional) and load the file.
   If the file no longer exists, the entry is removed from the list (history line
   or watch-later file) instead.
-- =Delete= action or =del= key: remove that single entry (or watch-later file)
-  immediately, without confirmation.
+- =Delete= action or =del= key: remove that single entry immediately.
 
 * Cleanup
 
