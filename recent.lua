@@ -314,17 +314,113 @@ local sources = {
 	},
 }
 
+local function utf8_char(codepoint)
+	if codepoint < 0x80 then
+		return string.char(codepoint)
+	elseif codepoint < 0x800 then
+		return string.char(
+			0xC0 + math.floor(codepoint / 0x40),
+			0x80 + codepoint % 0x40
+		)
+	elseif codepoint < 0x10000 then
+		return string.char(
+			0xE0 + math.floor(codepoint / 0x1000),
+			0x80 + math.floor(codepoint / 0x40) % 0x40,
+			0x80 + codepoint % 0x40
+		)
+	end
+	return string.char(
+		0xF0 + math.floor(codepoint / 0x40000),
+		0x80 + math.floor(codepoint / 0x1000) % 0x40,
+		0x80 + math.floor(codepoint / 0x40) % 0x40,
+		0x80 + codepoint % 0x40
+	)
+end
+
+local function lower_codepoint(codepoint)
+	if codepoint >= 0x41 and codepoint <= 0x5A then
+		return codepoint + 0x20
+	end
+	if (codepoint >= 0xC0 and codepoint <= 0xD6)
+		or (codepoint >= 0xD8 and codepoint <= 0xDE) then
+		return codepoint + 0x20
+	end
+	if codepoint == 0x178 then
+		return 0xFF
+	end
+	if codepoint >= 0x400 and codepoint <= 0x40F then
+		return codepoint + 0x50
+	end
+	if codepoint >= 0x410 and codepoint <= 0x42F then
+		return codepoint + 0x20
+	end
+	if (codepoint >= 0x460 and codepoint <= 0x481
+		or codepoint >= 0x48A and codepoint <= 0x4BF
+		or codepoint >= 0x4D0 and codepoint <= 0x4FF) and codepoint % 2 == 0 then
+		return codepoint + 1
+	end
+	return codepoint
+end
+
+-- Lua's string.lower() is byte-oriented and leaves non-ASCII UTF-8 unchanged
+-- in mpv's C locale. Handle the common Latin and Cyrillic ranges explicitly.
+local function utf8_lower(value)
+	local result = {}
+	local i = 1
+	while i <= #value do
+		local c = value:byte(i)
+		local codepoint, length
+		if c < 0x80 then
+			codepoint, length = c, 1
+		elseif c >= 0xC2 and c <= 0xDF then
+			local c2 = value:byte(i + 1)
+			if c2 and c2 >= 0x80 and c2 <= 0xBF then
+				codepoint, length = (c % 0x20) * 0x40 + (c2 % 0x40), 2
+			end
+		elseif c >= 0xE0 and c <= 0xEF then
+			local c2, c3 = value:byte(i + 1, i + 2)
+			if c2 and c3 and c2 >= 0x80 and c2 <= 0xBF and c3 >= 0x80 and c3 <= 0xBF then
+				codepoint = (c % 0x10) * 0x1000 + (c2 % 0x40) * 0x40 + (c3 % 0x40)
+				length = 3
+			end
+		elseif c >= 0xF0 and c <= 0xF4 then
+			local c2, c3, c4 = value:byte(i + 1, i + 3)
+			if c2 and c3 and c4
+				and c2 >= 0x80 and c2 <= 0xBF
+				and c3 >= 0x80 and c3 <= 0xBF
+				and c4 >= 0x80 and c4 <= 0xBF
+			then
+				codepoint = (c % 0x08) * 0x40000 + (c2 % 0x40) * 0x1000
+					+ (c3 % 0x40) * 0x40 + (c4 % 0x40)
+				length = 4
+			end
+		end
+		if not codepoint then
+			result[#result + 1] = value:sub(i, i)
+			i = i + 1
+		else
+			result[#result + 1] = utf8_char(lower_codepoint(codepoint))
+			i = i + length
+		end
+	end
+	return table.concat(result)
+end
+
 local function filtered_entries()
 	if state.query == "" then
 		return state.entries
 	end
 	local terms = {}
-	for term in state.query:lower():gmatch("%S+") do
+	for term in utf8_lower(state.query):gmatch("%S+") do
 		terms[#terms + 1] = term
 	end
 	local result = {}
 	for _, entry in ipairs(state.entries) do
-		local text = (state.source.format(entry) .. " " .. (entry.path or "")):lower()
+		local text = entry.search_text
+		if not text then
+			text = utf8_lower(state.source.format(entry) .. " " .. (entry.path or ""))
+			entry.search_text = text
+		end
 		local matches = true
 		for _, term in ipairs(terms) do
 			if not text:find(term, 1, true) then
