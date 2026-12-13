@@ -28,6 +28,8 @@ options.read_options(native, "select")
 
 local PAGE = math.max(1, math.floor(tonumber(o.page_size) or 50))
 local SCRIPT = mp.get_script_name()
+local WINDOWS = mp.get_property("platform") == "windows"
+local CLEANUP_BATCH = 25
 
 local uosc_available = false
 local state = {
@@ -42,8 +44,147 @@ local function expand(path)
 	return mp.command_native({ "expand-path", path })
 end
 
+local function is_url(path)
+	return path:find("://", 1, true) ~= nil
+end
+
+local function is_absolute_path(path)
+	if WINDOWS then
+		return path:match("^%a:[/\\]") ~= nil or path:match("^[/\\]") ~= nil
+	end
+	return path:sub(1, 1) == "/"
+end
+
+-- Only paths that unambiguously refer to a local file may be checked and
+-- removed automatically. Watch-later configs can contain a basename or a
+-- truncated path, so those are left alone.
+local function can_verify_path(path, kind)
+	if type(path) ~= "string" or path == "" or is_url(path) or not is_absolute_path(path) then
+		return false
+	end
+	if kind == "later" then
+		if #path >= 1023 or mp.get_property_bool("ignore-path-in-watch-later-config") then
+			return false
+		end
+	end
+	return true
+end
+
+local function report_error(message)
+	mp.msg.error(message)
+	mp.osd_message(message, 3000)
+end
+
+local function read_lines(path)
+	local file, err = io.open(path, "r")
+	if not file then
+		return nil, err
+	end
+	local lines = {}
+	for line in file:lines() do
+		lines[#lines + 1] = line
+	end
+	file:close()
+	return lines
+end
+
+local function lines_to_content(lines)
+	if #lines == 0 then
+		return ""
+	end
+	return table.concat(lines, "\n") .. "\n"
+end
+
+-- Replace the file atomically so a crash cannot leave a truncated history.
+local function write_file_atomic(path, content)
+	local tmp = path .. ".recent.tmp"
+	local file, err = io.open(tmp, "w")
+	if not file then
+		return nil, err
+	end
+	local ok, write_err = file:write(content)
+	if not ok then
+		file:close()
+		os.remove(tmp)
+		return nil, write_err
+	end
+	local closed, close_err = file:close()
+	if not closed then
+		os.remove(tmp)
+		return nil, close_err
+	end
+	local renamed, rename_err = os.rename(tmp, path)
+	if renamed then
+		return true
+	end
+	if WINDOWS then
+		local backup = path .. ".recent.bak"
+		os.remove(backup)
+		local moved, move_err = os.rename(path, backup)
+		if not moved then
+			os.remove(tmp)
+			return nil, move_err
+		end
+		local replaced, replace_err = os.rename(tmp, path)
+		if replaced then
+			os.remove(backup)
+			return true
+		end
+		os.rename(backup, path)
+		os.remove(tmp)
+		return nil, replace_err
+	end
+	os.remove(tmp)
+	return nil, rename_err
+end
+
+-- Serialize read-modify-write cycles between recent.mpv instances. The lock is
+-- best-effort: mpv itself appends history without taking it.
+local function open_lock_file(path)
+	local file = io.open(path, "wx")
+	if file then
+		return file
+	end
+	if utils.file_info(path) then
+		return nil
+	end
+	-- Lua builds without the "x" mode extension still need a usable lock.
+	return io.open(path, "w")
+end
+
+local function acquire_lock(path)
+	local lock_path = path .. ".lock"
+	local file = open_lock_file(lock_path)
+	if not file then
+		local info = utils.file_info(lock_path)
+		if info and os.time() - (info.mtime or 0) > 30 then
+			os.remove(lock_path)
+			file = open_lock_file(lock_path)
+		end
+	end
+	if not file then
+		return nil
+	end
+	file:write(tostring(os.time()), "\n")
+	file:close()
+	return lock_path
+end
+
+local function with_lock(path, callback)
+	local lock_path = acquire_lock(path)
+	if not lock_path then
+		return nil, "history is busy"
+	end
+	local ok, result, err = pcall(callback)
+	os.remove(lock_path)
+	if not ok then
+		return nil, result
+	end
+	return result, err
+end
+
 local function get_ext(path)
-	if path:find("://") then
+	if is_url(path) then
 		return (path:match("^(%a[%w.+-]-)://") or ""):upper()
 	end
 	return (path:match(".+%.(%w+)$") or ""):upper()
@@ -67,7 +208,11 @@ local function read_history()
 	for line in file:lines() do
 		line_number = line_number + 1
 		local entry = utils.parse_json(line)
-		if entry and entry.path then
+		if entry
+			and type(entry.path) == "string"
+			and entry.path ~= ""
+			and (entry.title == nil or type(entry.title) == "string")
+		then
 			entry.line = line_number
 			entries[#entries + 1] = entry
 		end
@@ -98,11 +243,27 @@ local function format_history(entry)
 	if entry.title then
 		return prefix .. entry.title .. " (" .. entry.path .. ")"
 	end
-	if entry.path:find("://") then
+	if is_url(entry.path) then
 		return prefix .. entry.path
 	end
 	local dir, filename = utils.split_path(entry.path)
 	return prefix .. filename .. " (" .. dir .. ")"
+end
+
+local function read_watch_later_path(path)
+	local file = io.open(path, "r")
+	if not file then
+		return nil
+	end
+	local line = file:read()
+	file:close()
+	if line and line ~= "# redirect entry" and line:match("^# ") then
+		local media_path = line:sub(3)
+		if media_path ~= "" then
+			return media_path
+		end
+	end
+	return nil
 end
 
 local function read_watch_later()
@@ -113,18 +274,14 @@ local function read_watch_later()
 	local entries = {}
 	for _, name in ipairs(utils.readdir(dir, "files") or {}) do
 		local full = utils.join_path(dir, name)
-		local file = io.open(full, "r")
-		if file then
-			local line = file:read()
-			file:close()
-			if line and line ~= "# redirect entry" and line:find("^#") then
-				local info = utils.file_info(full)
-				entries[#entries + 1] = {
-					path = line:sub(3),
-					time = info and info.mtime or 0,
-					file = full,
-				}
-			end
+		local path = read_watch_later_path(full)
+		if path then
+			local info = utils.file_info(full)
+			entries[#entries + 1] = {
+				path = path,
+				time = info and info.mtime or 0,
+				file = full,
+			}
 		end
 	end
 	table.sort(entries, function(a, b) return a.time > b.time end)
@@ -207,7 +364,14 @@ local function build_menu()
 		items[#items + 1] = {
 			title = source.format(entry),
 			hint = get_ext(entry.path),
-			value = { path = entry.path, line = entry.line, file = entry.file },
+			value = {
+				path = entry.path,
+				line = entry.line,
+				file = entry.file,
+				time = entry.time,
+				title = entry.title,
+				kind = state.kind,
+			},
 			actions = { { name = "delete", icon = "delete", label = "Delete (del)" } },
 		}
 	end
@@ -292,18 +456,70 @@ end
 
 local delete_entry
 
+local function entry_matches(entry, value)
+	if not entry or entry.path ~= value.path then
+		return false
+	end
+	if value.time ~= nil and entry.time ~= value.time then
+		return false
+	end
+	if value.title ~= nil and entry.title ~= value.title then
+		return false
+	end
+	return true
+end
+
+local function find_history_line(lines, value)
+	local line = tonumber(value.line)
+	if line and lines[line] then
+		local entry = utils.parse_json(lines[line])
+		if entry_matches(entry, value) then
+			return line
+		end
+	end
+	for i, text in ipairs(lines) do
+		if entry_matches(utils.parse_json(text), value) then
+			return i
+		end
+	end
+	return nil
+end
+
+local function delete_history_entry(value)
+	local path = history_file_path()
+	local ok, err = with_lock(path, function()
+		local lines, read_err = read_lines(path)
+		if not lines then
+			return nil, read_err
+		end
+		local index = find_history_line(lines, value)
+		if not index then
+			return nil, "history entry no longer exists"
+		end
+		table.remove(lines, index)
+		return write_file_atomic(path, lines_to_content(lines))
+	end)
+	if not ok then
+		report_error("Cannot update watch history: " .. tostring(err))
+	end
+	return ok
+end
+
 local function open_entry(value)
-	if not value or not value.path then
+	if not value or type(value.path) ~= "string" or value.path == "" then
 		return
 	end
-	if o.remove_missing and not value.path:find("://") then
+	local kind = value.kind or state.kind
+	if o.remove_missing and can_verify_path(value.path, kind) then
 		if not utils.file_info(value.path) then
 			delete_entry(value)
 			refresh_menu()
 			return
 		end
 	end
-	close_menu(state.source.type)
+	if state.source then
+		close_menu(state.source.type)
+	end
 	if o.write_watch_later then
 		mp.command("write-watch-later-config")
 	end
@@ -312,42 +528,27 @@ end
 
 function delete_entry(value)
 	if not value then
-		return
+		return true
 	end
-	local line = tonumber(value.line)
-	if line then
-		local path = history_file_path()
-		local file = io.open(path, "r")
-		if not file then
-			return
-		end
-		local lines = {}
-		for text in file:lines() do
-			lines[#lines + 1] = text
-		end
-		file:close()
-		if not lines[line] then
-			return
-		end
-		local kept = {}
-		for i, text in ipairs(lines) do
-			if i ~= line then
-				kept[#kept + 1] = text
-			end
-		end
-		local output = io.open(path, "w")
-		if not output then
-			mp.msg.error("Cannot update watch history")
-			return
-		end
-		output:write(table.concat(kept, "\n"))
-		if #kept > 0 then
-			output:write("\n")
-		end
-		output:close()
-	elseif value.file then
-		os.remove(value.file)
+	if value.line then
+		return delete_history_entry(value)
 	end
+	if value.file then
+		local current = read_watch_later_path(value.file)
+		if not current then
+			return true
+		end
+		if current ~= value.path then
+			report_error("Watch-later entry changed; menu refreshed")
+			return false
+		end
+		local ok, err = os.remove(value.file)
+		if not ok then
+			report_error("Cannot remove watch-later entry: " .. tostring(err))
+		end
+		return ok
+	end
+	return true
 end
 
 mp.register_script_message("menu-event", function(json)
