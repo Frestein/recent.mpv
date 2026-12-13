@@ -293,7 +293,7 @@ local function format_watch_later(entry)
 	if not ok then
 		date = tostring(entry.time)
 	end
-	return date .. " " .. entry.path
+	return "(" .. date .. ") " .. entry.path
 end
 
 local sources = {
@@ -609,7 +609,7 @@ local function start_cleanup(selection)
 	-- history and watch-later lists, and both need to be checked.
 	local seen = { history = {}, later = {} }
 	local function add(path, kind, file)
-		if not path or path:find("://") or seen[kind][path] then
+		if type(path) ~= "string" or seen[kind][path] or not can_verify_path(path, kind) then
 			return
 		end
 		seen[kind][path] = true
@@ -642,12 +642,24 @@ local function start_cleanup(selection)
 		if not cleanup_state then
 			return
 		end
-		for _ = 1, 100 do
+		for _ = 1, CLEANUP_BATCH do
 			local item = cleanup_state.queue[cleanup_state.index]
 			if not item then
+				for path in pairs(cleanup_state.missing_history) do
+					if utils.file_info(path) then
+						cleanup_state.missing_history[path] = nil
+					end
+				end
 				local history_count = 0
-				for _ in pairs(cleanup_state.missing_history) do
-					history_count = history_count + 1
+				for _, entry in ipairs(read_history() or {}) do
+					if cleanup_state.missing_history[entry.path] then
+						history_count = history_count + 1
+					end
+				end
+				for file, path in pairs(cleanup_state.missing_later) do
+					if utils.file_info(path) or read_watch_later_path(file) ~= path then
+						cleanup_state.missing_later[file] = nil
+					end
 				end
 				local later_count = 0
 				for _ in pairs(cleanup_state.missing_later) do
@@ -693,28 +705,35 @@ local function apply_cleanup()
 	local missing = cleanup_state.missing_history
 	if next(missing) then
 		local path = history_file_path()
-		local file = io.open(path, "r")
-		if file then
+		local ok, err = with_lock(path, function()
+			local lines, read_err = read_lines(path)
+			if not lines then
+				return nil, read_err
+			end
 			local kept = {}
-			for line in file:lines() do
+			for _, line in ipairs(lines) do
 				local entry = utils.parse_json(line)
-				if not entry or not missing[entry.path] then
+				if entry and type(entry.path) == "string" and missing[entry.path] then
+					if utils.file_info(entry.path) then
+						kept[#kept + 1] = line
+					end
+				else
 					kept[#kept + 1] = line
 				end
 			end
-			file:close()
-			local output = io.open(path, "w")
-			if output then
-				output:write(table.concat(kept, "\n"))
-				if #kept > 0 then
-					output:write("\n")
-				end
-				output:close()
-			end
+			return write_file_atomic(path, lines_to_content(kept))
+		end)
+		if not ok then
+			report_error("Cannot update watch history: " .. tostring(err))
 		end
 	end
-	for file in pairs(cleanup_state.missing_later) do
-		os.remove(file)
+	for file, path in pairs(cleanup_state.missing_later) do
+		if read_watch_later_path(file) == path and not utils.file_info(path) then
+			local ok, err = os.remove(file)
+			if not ok then
+				report_error("Cannot remove watch-later entry: " .. tostring(err))
+			end
+		end
 	end
 	cleanup_state = nil
 	close_menu("recent_cleanup_confirm")
