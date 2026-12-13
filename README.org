@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 #+title: ⏮️ recent.mpv
 #+author: Frestein
 #+email: fresteinart@gmail.com
@@ -10,6 +11,11 @@ from =watch-history-path= (=~~state/watch_history.jsonl= by default) and from
 the watch-later directory. Formatting and deduplication match the built-in
 =select.lua= menus.
 
+* Installation
+
+Copy =recent.lua= to =~/.config/mpv/scripts/= and =script-opts/recent.conf= to
+=~/.config/mpv/script-opts/=.
+
 * Key bindings
 
 Override the native bindings in =input.conf=:
@@ -19,9 +25,8 @@ g-h script-binding recent/watch-history  #! Recently played
 g-w script-binding recent/watch-later    #! Watch later
 #+end_src
 
-With uosc loaded, these open a paged uosc menu. Without uosc they fall back to an
-amazingly fast native menu for =select-watch-history= / =select-watch-later=
-bindings.
+With uosc loaded, these open a paged uosc menu. Without uosc they fall back to the
+native =select-watch-history= / =select-watch-later= menus.
 
 * uosc integration
 
@@ -42,15 +47,26 @@ measure thousands of item strings at once.
 - Activate an entry: save the current position (optional) and load the file.
   If the file no longer exists, the entry is removed from the list (history line
   or watch-later file) instead.
-- =Delete= action or =del= key: remove that single entry immediately.
+- =Delete= action or =del= key: remove that single entry immediately. During
+  search, use =shift+del= because =del= edits the query.
+
+These actions are handled by the uosc menu. The native fallback keeps the
+behavior of =select.lua=.
 
 * Cleanup
 
-Call =script-message-to recent cleanup= (or =script-binding recent/cleanup=) to
-scan all history and watch-later entries for missing local files. URLs are
-skipped. A confirmation shows how many entries were found before they are
-removed; nothing is printed afterwards. Pass =history= or =later= to limit the
-scan to one source.
+Cleanup requires uosc. Call =script-message-to recent cleanup= (or
+=script-binding recent/cleanup=) to scan all history and watch-later entries for
+missing local files. A confirmation shows how many entries were found before
+they are removed. Pass =history= or =later= to limit the scan to one source:
+
+#+begin_src ini
+script-message-to recent cleanup history
+script-message-to recent cleanup later
+#+end_src
+
+Entries whose paths cannot be verified safely are left alone: URLs, relative
+paths, and watch-later entries affected by =ignore-path-in-watch-later-config=.
 
 * Settings
 
@@ -58,17 +74,19 @@ scan to one source.
 
 - =write_watch_later=yes= — save the current file's position before switching.
 - =page_size=50= — number of entries sent to uosc per page.
-- =remove_missing=yes= — drop a selected entry when its file is unavailable.
+- =remove_missing=yes= — drop a selected entry when its file is unavailable and
+  its path can be verified safely.
+
+These settings apply to the uosc menus.
 
 Formatting and deduplication come from =script-opts/select.conf=
 (=history_date_format=, =hide_history_duplicates=), the options used by the
 native =select.lua=.
 
-* Acknowledgments
+* Credits
 
-- [[https://github.com/hacel/recent][hacel/recent]] — original =recent.lua= this
-  project is based on.
+- [[https://github.com/hacel/recent][hacel/recent]] — original =recent.lua= this project is based on.
 
 * License
 
-GPL-3.0. See [[file:LICENSE][LICENSE]].
+This project is distributed under the GNU General Public License v3.0 or later. See the [[file:LICENSE][LICENSE]] file for details.

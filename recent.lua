@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-3.0-or-later
 -- Enhanced recent menus for mpv.
 --
 -- g-h / g-w are remapped in input.conf to script bindings provided here.
