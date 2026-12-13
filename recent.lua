@@ -391,6 +391,7 @@ local function build_menu()
 		items = items,
 		callback = { SCRIPT, "menu-event" },
 		on_search = "callback",
+		search_suggestion = state.query ~= "" and state.query or nil,
 	}
 end
 
@@ -742,7 +743,14 @@ end
 
 mp.register_script_message("cleanup-event", function(json)
 	local event = utils.parse_json(json)
-	if not event or event.type ~= "activate" then
+	if not event then
+		return
+	end
+	if event.type == "close" then
+		cleanup_state = nil
+		return
+	end
+	if event.type ~= "activate" then
 		return
 	end
 	if event.value == "yes" then
@@ -757,14 +765,19 @@ mp.register_script_message("cleanup", function(arg)
 	start_cleanup(arg)
 end)
 mp.add_key_binding(nil, "cleanup", function(info)
-	start_cleanup(info.arg)
+	if info.event == "down" or info.event == "press" then
+		start_cleanup(info.arg)
+	end
 end, { complex = true })
 
--- uosc broadcasts its version on load, so late loading is handled as well.
+-- uosc broadcasts its version on load. The probe also detects an already
+-- loaded uosc, which does not answer get-version but accepts the message.
 mp.register_script_message("uosc-version", function()
 	uosc_available = true
 end)
-mp.commandv("script-message-to", "uosc", "get-version", SCRIPT)
+if mp.commandv("script-message-to", "uosc", "get-version", SCRIPT) then
+	uosc_available = true
+end
 
 -- Bound explicitly in input.conf: g-h / g-w. No other keys are touched.
 mp.add_key_binding(nil, "watch-history", function() open_menu("history") end)
